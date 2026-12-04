@@ -1,6 +1,5 @@
 # Paseo Quota Handoff
 
-[![Plugin CI](https://github.com/2h1082/paseo-quota-handoff/actions/workflows/ci.yml/badge.svg)](https://github.com/2h1082/paseo-quota-handoff/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 **An opt-in [Paseo](https://paseo.sh/) daemon plugin that asks your running AI agent to save a task handoff before its account quota runs low.**
@@ -127,7 +126,7 @@ npm test
 npm pack --dry-run
 ```
 
-The tests cover quota parsing, independent period decisions, account changes, deduplication, restart recovery, delivery and file verification, settings migration, and UI state handling. CI runs these checks on Windows. The package is marked `private` to prevent accidental npm publication; **GitHub source distribution is supported**.
+The tests cover quota parsing, independent period decisions, account changes, deduplication, restart recovery, delivery and file verification, settings migration, and UI state handling. Run the local checks above before opening or merging a pull request. The package is marked `private` to prevent accidental npm publication; **GitHub source distribution is supported**.
 
 ```text
 client/             Paseo settings UI
