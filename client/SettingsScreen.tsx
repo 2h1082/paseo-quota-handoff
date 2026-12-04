@@ -97,15 +97,15 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   return <View style={styles.main}>
-    <SettingsSection title="Quota handoff monitoring" info="Checks the current account's explicitly reported five-hour and weekly quota windows. Monitoring starts OFF; dry-run never messages an agent.">
+    <SettingsSection title="Quota handoff monitoring" info="Checks five-hour and weekly account quotas only for running agents. Monitoring starts OFF; dry-run never messages an agent.">
       <SettingsCard>
         <SettingsSwitch label="Monitoring enabled" hint="OFF immediately stops checks and new messages" value={values.enabled} onValueChange={(enabled) => save({ ...values, enabled })} />
         <SettingsSwitch label="Dry-run only" hint="Record candidates without sending handoff instructions" value={values.dryRun} onValueChange={(dryRun) => save({ ...values, dryRun })} />
-        <SettingsSwitch label="Steer running agents" hint="Send a handoff request into an active Codex, Claude, OpenCode or Pi turn. Paseo may interrupt if native steering is unavailable; OFF waits for an idle turn." value={values.activeTurnMode === "steer"} onValueChange={(enabled) => save({ ...values, activeTurnMode: enabled ? "steer" : "defer" })} />
+        <SettingsSwitch label="Steer running agents" hint="Send into an active Codex, Claude, OpenCode or Pi turn. Paseo may interrupt if native steering is unavailable; OFF prevents dispatch. Idle agents are never intentionally woken." value={values.activeTurnMode === "steer"} onValueChange={(enabled) => save({ ...values, activeTurnMode: enabled ? "steer" : "defer" })} />
         <SettingsSwitch label="Include child agents" hint="Off includes parent agents only" value={values.includeChildAgents} onValueChange={(includeChildAgents) => save({ ...values, includeChildAgents })} />
       </SettingsCard>
     </SettingsSection>
-    <SettingsSection title="Independent quota limits" info="Enable either period or both. Each triggers at or below its own remaining percentage, inclusive. A simultaneous trigger generates one handoff request.">
+    <SettingsSection title="Independent quota limits" info="Each enabled period triggers at or below its positive remaining threshold. Any reported exhausted window blocks delivery. A simultaneous trigger generates one request. Recommended starting thresholds: 20% five-hour, 15% weekly.">
       <SettingsCard>
         <SettingsSwitch label="Five-hour limit" hint="Current account's 300-minute window" value={values.fiveHour.enabled} onValueChange={(enabled) => save({ ...values, fiveHour: { ...values.fiveHour, enabled } })} />
         <SettingsInput key={revision + ":five-hour"} label="Five-hour remaining threshold (%)" initialValue={dirtyFields.current.has("five") ? fiveHourThreshold : String(values.fiveHour.remainingThresholdPercent)} onChangeText={(text) => { markEdited("five"); setFiveHourThreshold(text); }} placeholder="10" />
@@ -116,13 +116,13 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     <SettingsSection title="Polling and targets">
       <SettingsCard>
         <SettingsInput key={revision + ":interval"} label="Polling interval (seconds)" initialValue={dirtyFields.current.has("interval") ? interval : String(values.pollIntervalSeconds)} onChangeText={(text) => { markEdited("interval"); setInterval(text); }} placeholder="60" />
-        <SettingsInput key={revision + ":targets"} label="Agent IDs (comma separated, blank = all)" initialValue={dirtyFields.current.has("targets") ? targets : values.targetAgentIds.join(", ")} onChangeText={(text) => { markEdited("targets"); setTargets(text); }} placeholder="All eligible agents" />
+        <SettingsInput key={revision + ":targets"} label="Agent IDs (comma separated, blank = all running)" initialValue={dirtyFields.current.has("targets") ? targets : values.targetAgentIds.join(", ")} onChangeText={(text) => { markEdited("targets"); setTargets(text); }} placeholder="All running agents" />
         <SettingsAction label="Apply configuration" actionLabel="Save" onPress={() => { void saveDetailedSettings(); }} />
       </SettingsCard>
       {error && <Text style={styles.error}>{error}</Text>}
       {settings.saveError && <Text style={styles.error}>{settings.saveError}</Text>}
     </SettingsSection>
-    <SettingsSection title="Diagnostics" info="Five-hour and weekly values are shown separately. Provider reports may be cached for roughly five minutes; accepted means delivery and verified requires a readable Markdown file.">
+    <SettingsSection title="Diagnostics" info="Only running agents are polled; historical requests remain visible for readback. Provider refresh timing is best effort. Accepted means delivery; verified requires a readable Markdown file.">
       <SettingsCard>
         <SettingsRow label="Last scan" hint={formatTime(diagnostics.data?.lastScanAt)} />
         <SettingsRow label="Monitor" hint={values.enabled ? (diagnostics.data?.busy ? "Checking" : "Enabled") : "OFF"} />
@@ -134,7 +134,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <Text style={styles.text}>{agent.agentId}: {agent.status.toUpperCase()}</Text>
         {agent.periods?.map((period) => <Text key={period.period} style={styles.muted}>
           {period.period === "five_hour" ? "Five-hour" : "Weekly"}: {period.status === "available" ? `${period.remainingPercent}% remaining` : period.status.toUpperCase()}
-          {` · Trigger ≤${period.thresholdPercent}% · Fetched ${formatTime(period.fetchedAt)}`}
+          {` · Trigger 0–${period.thresholdPercent}% (excluding 0%) · Fetched ${formatTime(period.fetchedAt)}`}
           {period.resetAt ? ` · Reset ${new Date(period.resetAt).toLocaleString()}` : ""}
           {period.candidate ? " · candidate" : ""}
         </Text>)}

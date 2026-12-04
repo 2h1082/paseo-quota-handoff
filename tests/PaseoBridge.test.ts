@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DeferredSendError, KnownUnsentError, QuotaChangedBeforeSendError, knownSteeringProvider, listAgentTargets, recentAgentOutput, sendHandoff } from "../server/PaseoBridge";
+import { DeferredSendError, KnownUnsentError, QuotaChangedBeforeSendError, inspectTaskProjectRoot, knownSteeringProvider, listAgentTargets, recentAgentOutput, sendHandoff } from "../server/PaseoBridge";
 import { DEFAULT_CONFIG, sameEligibleWindows, type QuotaSample, type QuotaWindows } from "../server/Policy";
 import { createQuotaWindowReader } from "../server/QuotaReader";
 
 const id = "11111111-2222-4333-8444-555555555555";
 const cwd = process.platform === "win32" ? "D:\\WorkingProjects\\Example" : "/tmp/WorkingProjects/Example";
-const inspect = { Id: id, Cwd: cwd, Status: "idle", Archived: false, ParentAgentId: null };
+const inspect = { Id: id, Cwd: cwd, Status: "running", Provider: "codex", Archived: false, ParentAgentId: null };
 
-test("real Paseo 0.15.3 inspect PascalCase fields are accepted for safe idle delivery", async () => {
+test("real Paseo 0.15.3 inspect PascalCase fields are accepted for active steering", async () => {
   const requests: string[][] = [];
   const cli = async (args: string[]) => {
     requests.push(args);
@@ -16,15 +16,15 @@ test("real Paseo 0.15.3 inspect PascalCase fields are accepted for safe idle del
     if (args[0] === "agent" && args[1] === "send") return JSON.stringify({ ok: true });
     throw new Error("unexpected invocation");
   };
-  await sendHandoff(cli, id, "preserve this task", "idle");
-  assert.deepEqual(requests.map((args) => args[1]), ["inspect", "inspect", "send"]);
-  assert.equal(requests[2].includes("--no-wait"), true);
-  assert.ok(requests[2].includes("--behavior"));
-  assert.equal(requests[2][requests[2].indexOf("--behavior") + 1], "steer");
+  await sendHandoff(cli, id, "preserve this task", "steer");
+  assert.deepEqual(requests.map((args) => args[1]), ["inspect", "inspect", "inspect", "send"]);
+  assert.equal(requests[3].includes("--no-wait"), true);
+  assert.ok(requests[3].includes("--behavior"));
+  assert.equal(requests[3][requests[3].indexOf("--behavior") + 1], "steer");
 });
 
 test("pre-send inspect failures are known unsent and never consume a quota claim", async () => {
-  await assert.rejects(sendHandoff(async () => "not JSON", id, "preserve", "idle"), KnownUnsentError);
+  await assert.rejects(sendHandoff(async () => "not JSON", id, "preserve", "steer"), KnownUnsentError);
 });
 
 test("monitor OFF after async inspection prevents the actual send command", async () => {
@@ -34,7 +34,7 @@ test("monitor OFF after async inspection prevents the actual send command", asyn
     if (args[1] === "inspect") return JSON.stringify(inspect);
     throw new Error("send must not execute after OFF");
   };
-  await assert.rejects(sendHandoff(cli, id, "preserve", "idle", async () => false), KnownUnsentError);
+  await assert.rejects(sendHandoff(cli, id, "preserve", "steer", async () => false), KnownUnsentError);
   assert.deepEqual(requests.map((args) => args[1]), ["inspect"]);
 });
 
@@ -60,17 +60,16 @@ test("a portable agent account switch during slow inspect revokes the unsent han
   assert.deepEqual(requests.map((args) => args[1]), ["inspect"]);
 });
 
-test("defer mode refuses to steer an agent that became busy during quota refresh", async () => {
-  let inspections = 0;
+test("idle behavior always defers even when the agent is currently idle", async () => {
   const requests: string[][] = [];
   const cli = async (args: string[]): Promise<string> => {
     requests.push(args);
     if (args[1] === "inspect") return JSON.stringify({ ...inspect,
-      Provider: "codex", Status: ++inspections === 1 ? "idle" : "running" });
-    throw new Error("defer mode must not steer the newly busy agent");
+      Provider: "codex", Status: "idle" });
+    throw new Error("idle behavior must not send");
   };
   await assert.rejects(sendHandoff(cli, id, "handoff", "idle", async () => true), DeferredSendError);
-  assert.deepEqual(requests.map((args) => args[1]), ["inspect", "inspect"]);
+  assert.deepEqual(requests.map((args) => args[1]), ["inspect"]);
 });
 
 test("monitor OFF or reload during the final inspection cannot issue agent send", async () => {
@@ -85,7 +84,7 @@ test("monitor OFF or reload during the final inspection cannot issue agent send"
     }
     throw new Error("send must be canceled after OFF/reload");
   };
-  await assert.rejects(sendHandoff(cli, id, "handoff", "idle",
+  await assert.rejects(sendHandoff(cli, id, "handoff", "steer",
     async () => true, async () => stillEnabled), KnownUnsentError);
   assert.deepEqual(requests.map((args) => args[1]), ["inspect", "inspect"]);
 });
@@ -139,7 +138,7 @@ test("handoff result observation filters assistant messages instead of echoing o
   assert.equal(invoked.includes("text"), false);
 });
 
-test("busy or archived agents cannot be interrupted or messaged", async () => {
+test("idle behavior cannot steer a running agent", async () => {
   const requests: string[][] = [];
   const cli = async (args: string[]) => {
     requests.push(args);
@@ -149,18 +148,30 @@ test("busy or archived agents cannot be interrupted or messaged", async () => {
   assert.deepEqual(requests.map((args) => args[1]), ["inspect"]);
 });
 
-test("error and stopped agents reject steering even if the provider supports active turns", async () => {
-  for (const status of ["error", "failed", "stopped", "closed", "archived", "initializing", "unknown"]) {
-    const requests: string[][] = [];
-    const cli = async (args: string[]) => {
-      requests.push(args);
-      if (args[1] === "inspect") return JSON.stringify({
-        ...inspect, Provider: "codex", Status: status, running: false,
-      });
-      throw new Error("inactive agent must not receive handoff");
-    };
-    await assert.rejects(sendHandoff(cli, id, "handoff", "steer"), DeferredSendError);
-    assert.deepEqual(requests.map((args) => args[1]), ["inspect"], status);
+test("ineligible snapshots reject steering at every inspection", async () => {
+  const invalidSnapshots = [
+    ...["idle", "ready", "waiting", "error", "failed", "stopped", "closed",
+      "archived", "initializing", "unknown", undefined].flatMap((status) =>
+      [false, true].map((running) => ({ ...inspect, Status: status, running, isBusy: running }))),
+    { ...inspect, Status: "idle", state: "running" },
+    { ...inspect, Archived: true },
+    { ...inspect, Provider: "antigravity/gemini" },
+    { ...inspect, Provider: undefined },
+    { ...inspect, Id: "different-agent" },
+  ];
+  for (const invalid of invalidSnapshots) {
+    for (const invalidAt of [1, 2, 3]) {
+      const requests: string[][] = [];
+      const cli = async (args: string[]) => {
+        requests.push(args);
+        if (args[1] === "inspect") return JSON.stringify(requests.length === invalidAt
+          ? invalid
+          : inspect);
+        throw new Error("inactive agent must not receive handoff");
+      };
+      await assert.rejects(sendHandoff(cli, id, "handoff", "steer"), DeferredSendError);
+      assert.deepEqual(requests.map((args) => args[1]), Array(invalidAt).fill("inspect"), JSON.stringify(invalid));
+    }
   }
 });
 
@@ -176,11 +187,24 @@ test("known native providers accept active-turn steering, while unknown provider
     return JSON.stringify({ ok: true });
   };
   await sendHandoff(cli, id, "finish safe checkpoint and hand off", "steer");
-  assert.deepEqual(requests.map((args) => args[1]), ["inspect", "inspect", "send"]);
-  assert.equal(requests[2][requests[2].indexOf("--behavior") + 1], "steer");
+  assert.deepEqual(requests.map((args) => args[1]), ["inspect", "inspect", "inspect", "send"]);
+  assert.equal(requests[3][requests[3].indexOf("--behavior") + 1], "steer");
   requests.length = 0;
   await assert.rejects(sendHandoff(cli, id, "handoff", "idle"), DeferredSendError);
   assert.deepEqual(requests.map((args) => args[1]), ["inspect"]);
+});
+
+test("turn completion or settings change during the last inspect revokes delivery", async () => {
+  let current = true;
+  let inspections = 0;
+  const cli = async (args: string[]) => {
+    assert.equal(args[1], "inspect");
+    if (++inspections === 3) current = false;
+    return JSON.stringify(inspect);
+  };
+  await assert.rejects(sendHandoff(cli, id, "handoff", "steer",
+    async () => true, async () => true, () => current), DeferredSendError);
+  assert.equal(inspections, 3);
 });
 
 test("plugin cleanup during a deferred CLI inspect prevents handoff dispatch", async () => {
@@ -199,18 +223,25 @@ test("plugin cleanup during a deferred CLI inspect prevents handoff dispatch", a
 });
 
 test("agent listing excludes child agents unless explicitly included", async () => {
+  const inspectedIds: string[] = [];
   const cli = async (args: string[]) => {
     if (args[1] === "ls") return JSON.stringify([
-      { id, cwd, status: "idle" },
-      { id: "child-agent", cwd, status: "idle" },
+      { id, cwd, status: "running" },
+      { id: "child-agent", cwd, status: "busy" },
+      { id: "listed-child", cwd, status: "working", parentAgentId: id },
     ]);
+    inspectedIds.push(args[2]);
     return JSON.stringify({ ...inspect,
       Id: args[2], ParentAgentId: args[2] === "child-agent" ? id : null });
   };
   const roots = await listAgentTargets(cli);
   assert.deepEqual(roots.map((agent) => agent.id), [id]);
+  assert.deepEqual(inspectedIds, [id, "child-agent"]);
+  inspectedIds.length = 0;
   const all = await listAgentTargets(cli, { includeChildAgents: true, targetAgentIds: [] });
-  assert.deepEqual(all.map((agent) => agent.id), [id, "child-agent"]);
+  assert.deepEqual(all.map((agent) => agent.id), [id, "child-agent", "listed-child"]);
+  assert.deepEqual(inspectedIds, [id, "child-agent", "listed-child"]);
+  assert.deepEqual(all.map((agent) => agent.isChild), [false, true, true]);
 });
 
 test("background root agents are included even when child agents are excluded", async () => {
@@ -218,10 +249,59 @@ test("background root agents are included even when child agents are excluded", 
   const cli = async (args: string[]) => {
     if (args[1] === "ls") {
       usedBackground = args.includes("--background");
-      return JSON.stringify([{ id, cwd, status: "idle", background: true }]);
+      return JSON.stringify([{ id, cwd, status: "running", background: true }]);
     }
-    return JSON.stringify(inspect);
+    return JSON.stringify({ ...inspect, Id: args[2] });
   };
   assert.deepEqual((await listAgentTargets(cli)).map((agent) => agent.id), [id]);
   assert.equal(usedBackground, true);
+});
+
+test("historical and unknown listing entries never reach inspect, even if targeted", async () => {
+  const historical = [
+    ...Array.from({ length: 378 }, (_, i) => ({ id: `closed-${i}`, status: "closed" })),
+    ...Array.from({ length: 47 }, (_, i) => ({ id: `idle-${i}`, status: "idle" })),
+    ...Array.from({ length: 14 }, (_, i) => ({ id: `error-${i}`, status: "error" })),
+    { id: "missing" }, { id: "unknown", status: "unknown" },
+    { id: "ready", status: "ready" }, { id: "waiting", status: "waiting" },
+    { id: "archived", status: "running", archived: true },
+  ];
+  const requests: string[][] = [];
+  const cli = async (args: string[]) => {
+    requests.push(args);
+    if (args[1] === "ls") return JSON.stringify(historical);
+    return JSON.stringify(inspect);
+  };
+  assert.deepEqual(await listAgentTargets(cli), []);
+  assert.deepEqual(await listAgentTargets(cli, {
+    includeChildAgents: true, targetAgentIds: ["idle-0", "unknown", "archived"],
+  }), []);
+  assert.deepEqual(requests.map((args) => args[1]), ["ls", "ls"]);
+});
+
+test("running list status cannot substitute for actual inspect status", async () => {
+  const entries = ["running", "busy", "working", "idle", "ready", "waiting", "unknown", "missing", "archived"];
+  const inspectedIds: string[] = [];
+  const cli = async (args: string[]) => {
+    if (args[1] === "ls") return JSON.stringify(entries.map((status) =>
+      ({ id: status, cwd, provider: "codex", status: "running" })));
+    const inspectedId = args[2];
+    inspectedIds.push(inspectedId);
+    return JSON.stringify({ ...inspect, Id: inspectedId,
+      Status: inspectedId === "missing" ? undefined : inspectedId === "archived" ? "running" : inspectedId,
+      Archived: inspectedId === "archived" });
+  };
+  const targets = await listAgentTargets(cli);
+  assert.deepEqual(inspectedIds, entries);
+  assert.deepEqual(targets.map((target) => target.id), ["running", "busy", "working"]);
+  assert.ok(targets.every((target) => target.isActive && target.isBusy && target.supportsSteer));
+});
+
+test("historical receipt project-root recovery remains available for an idle or closed agent", async () => {
+  for (const status of ["idle", "closed"]) {
+    assert.equal(await inspectTaskProjectRoot(async (args) => {
+      assert.deepEqual(args, ["agent", "inspect", id, "--json"]);
+      return JSON.stringify({ ...inspect, Status: status });
+    }, id), cwd);
+  }
 });

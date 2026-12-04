@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { composeHandoffPrompt } from "./HandoffPrompt";
 import {
-  QUOTA_PERIODS, evaluateQuota, isValidConfig, ruleFor,
+  QUOTA_PERIODS, evaluateQuota, exhaustedQuota, isValidConfig, ruleFor,
   type MonitorConfig, type QuotaPeriod, type QuotaSample, type QuotaWindows,
 } from "./Policy";
 import { DispatchStoreLockedError, dispatchKey, type DispatchReceipt, type FileDispatchStore } from "./StateStore";
@@ -16,6 +16,7 @@ export interface AgentTarget {
   isBusy: boolean;
   /** Explicitly proven by provider integration, false if unknown. */
   supportsSteer: boolean;
+  turnId?: string;
 }
 
 export type AgentStatus = "unknown" | "skipped" | "candidate" | "deferred" | "claimed" | "accepted" | "verified" | "uncertain";
@@ -49,10 +50,11 @@ export interface CoordinatorPorts {
   now(): number;
   settings(): Promise<MonitorConfig | null>;
   agents(): Promise<AgentTarget[]>;
+  isCurrent?(agent: AgentTarget): boolean;
   quota(agentId: string, refresh: boolean): Promise<QuotaWindows>;
   /** Throws on unknown acceptance; neither success nor failure proves a file exists. */
   send(agentId: string, prompt: string, behavior: "steer" | "idle",
-    claimedWindows: Array<Extract<QuotaSample, { status: "available" }>>, taskProjectRoot: string): Promise<void>;
+    claimedWindows: Array<Extract<QuotaSample, { status: "available" }>>, taskProjectRoot: string, turnId?: string): Promise<void>;
   /** Only assistant output after the given request; user requests must be excluded. */
   output(agentId: string, acceptedAt: number): Promise<string>;
   /** Optional best-effort read-only lookup for legacy receipts with no stored task root. */
@@ -64,7 +66,7 @@ export interface CoordinatorPorts {
 function safeReason(reason: string): string {
   const known = new Set([
     "monitor-off", "period-disabled", "invalid-settings", "invalid-or-stale-window", "above-threshold",
-    "already-sent", "turn-in-progress", "no-project-root", "account-or-window-changed",
+    "already-sent", "turn-in-progress", "no-project-root", "account-or-window-changed", "quota-exhausted",
     "verification-pending", "agent-reported-save-failure", "dispatch-uncertain",
     "quota-unavailable", "cli-failed", "no-valid-agent", "settings-changed", "unexpected-error", "store-locked",
   ]);
@@ -72,6 +74,7 @@ function safeReason(reason: string): string {
 }
 
 function periodDiagnostics(windows: QuotaWindows, config: MonitorConfig, now: number): PeriodDiagnostic[] {
+  const exhausted = exhaustedQuota(windows, now);
   return QUOTA_PERIODS.map((period) => {
     const sample = windows[period];
     const rule = ruleFor(config, period);
@@ -79,21 +82,39 @@ function periodDiagnostics(windows: QuotaWindows, config: MonitorConfig, now: nu
     return {
       period, status: rule.enabled ? sample.status : "disabled",
       thresholdPercent: rule.remainingThresholdPercent,
-      candidate: decision.kind === "eligible",
+      candidate: !exhausted && decision.kind === "eligible",
       ...(sample.fetchedAt !== undefined ? { fetchedAt: sample.fetchedAt } : {}),
       ...(sample.status === "available" ? { remainingPercent: sample.remainingPercent } : {}),
       ...(sample.status === "available" ? { resetAt: sample.resetAt } : {}),
-      ...(decision.kind !== "eligible" ? { reason: safeReason(decision.reason) } : {}),
+      ...(exhausted && rule.enabled ? { reason: "quota-exhausted" } :
+        decision.kind !== "eligible" ? { reason: safeReason(decision.reason) } : {}),
     };
   });
 }
 
 type Available = Extract<QuotaSample, { status: "available" }>;
 
-/** Serial scan-to-send orchestrator. One instance and one writer per daemon/plugin process. */
+type AccountRefresh = Map<string, { agentId: string; report: Promise<QuotaWindows> }>;
+
+function accountIdentities(windows: QuotaWindows): Set<string> {
+  return new Set(QUOTA_PERIODS.flatMap((period) => {
+    const sample = windows[period];
+    return sample.status === "available" && sample.sourceId && sample.accountKey
+      ? [JSON.stringify([sample.sourceId, sample.accountKey])] : [];
+  }));
+}
+
+function accountIdentity(windows: QuotaWindows): string | undefined {
+  const identities = accountIdentities(windows);
+  return identities.size === 1 ? identities.values().next().value : undefined;
+}
+
+const MAX_CONCURRENT_AGENTS = 4;
+
 export class QuotaCoordinator {
   private readonly status = new Map<string, AgentDiagnostic>();
   private scanning = false;
+  private rescanRequested = false;
   private reconciling = false;
   private reconcileCursor = 0;
   private stopped = false;
@@ -124,6 +145,12 @@ export class QuotaCoordinator {
     this.status.set(agentId, { agentId, ...values });
   }
 
+  requestScan(): void {
+    if (this.stopped) return;
+    if (this.scanning) this.rescanRequested = true;
+    else void this.scan();
+  }
+
   async scan(): Promise<void> {
     if (this.scanning || this.stopped) return;
     this.scanning = true;
@@ -131,24 +158,41 @@ export class QuotaCoordinator {
     try {
       const config = await this.ports.settings();
       if (!config || !config.enabled || !isValidConfig(config)) return;
-      const agents = await this.ports.agents();
+      const agents = (await this.ports.agents()).filter((agent) =>
+        agent.isActive && agent.isBusy && (config.includeChildAgents || !agent.isChild) &&
+        (config.targetAgentIds.length === 0 || config.targetAgentIds.includes(agent.id)));
       this.scanError = null;
-      for (const agent of agents) {
-        if (!await this.permitted(generation)) break;
-        if (!agent.isActive || (agent.isChild && !config.includeChildAgents) ||
-          (config.targetAgentIds.length > 0 && !config.targetAgentIds.includes(agent.id))) continue;
-        try {
-          await this.scanAgent(agent, config, generation);
-        } catch (error) {
-          this.set(agent.id, { status: "unknown", reason: error instanceof DispatchStoreLockedError
-            ? "store-locked" : "unexpected-error" });
-        }
+      const active = new Set(agents.map((agent) => agent.id));
+      for (const id of this.status.keys()) {
+        if (!active.has(id)) this.status.delete(id);
       }
+      const refreshes: AccountRefresh = new Map();
+      let cursor = 0;
+      const lanes = await Promise.allSettled(Array.from({ length: Math.min(MAX_CONCURRENT_AGENTS, agents.length) }, async () => {
+        while (cursor < agents.length) {
+          if (!await this.permitted(generation)) return;
+          const agent = agents[cursor++];
+          if (!agent) return;
+          try {
+            await this.scanAgent(agent, config, generation, 1, refreshes);
+          } catch (error) {
+            this.set(agent.id, { status: "unknown", reason: error instanceof DispatchStoreLockedError
+              ? "store-locked" : "unexpected-error" });
+          }
+        }
+      }));
+      if (lanes.some((lane) => lane.status === "rejected")) this.scanError = "quota-unavailable";
       this.lastScanAt = this.ports.now();
     } catch {
       this.scanError = "quota-unavailable";
       this.lastScanAt = this.ports.now();
-    } finally { this.scanning = false; }
+    } finally {
+      this.scanning = false;
+      if (this.rescanRequested && !this.stopped) {
+        this.rescanRequested = false;
+        await this.scan();
+      }
+    }
   }
 
   /** Continue artifact readback independently of quota monitoring and the agent's active status. */
@@ -234,6 +278,8 @@ export class QuotaCoordinator {
   private stableEligible(
     previous: Available[], windows: QuotaWindows, config: MonitorConfig,
   ): { accountChanged: boolean; eligible: Available[] } {
+    if (exhaustedQuota(windows, this.ports.now())) return { accountChanged: false, eligible: [] };
+    if (accountIdentities(windows).size > 1) return { accountChanged: true, eligible: [] };
     const eligible: Available[] = [];
     const original = previous[0];
     for (const before of previous) {
@@ -270,9 +316,28 @@ export class QuotaCoordinator {
     return { accountChanged: false, eligible };
   }
 
-  private async scanAgent(agent: AgentTarget, config: MonitorConfig, generation: number, quotaRetryBudget = 1): Promise<void> {
+  private async freshObservation(agentId: string, cached: QuotaWindows, refreshes?: AccountRefresh): Promise<QuotaWindows> {
+    const identity = accountIdentity(cached);
+    if (!identity || !refreshes) return this.ports.quota(agentId, true);
+    let refresh = refreshes.get(identity);
+    if (!refresh) {
+      refresh = { agentId, report: this.ports.quota(agentId, true) };
+      refreshes.set(identity, refresh);
+    }
+    const report = await refresh.report;
+    // Share only a proven account observation, never another agent's send authority.
+    return refresh.agentId === agentId || accountIdentity(report) === identity
+      ? report : this.ports.quota(agentId, true);
+  }
+
+  private async scanAgent(agent: AgentTarget, config: MonitorConfig, generation: number,
+    quotaRetryBudget = 1, refreshes?: AccountRefresh): Promise<void> {
+    const isCurrent = () => this.ports.isCurrent?.(agent) ?? true;
+    if (!isCurrent()) return;
+    const cached = await this.ports.quota(agent.id, false);
+    if (!await this.permitted(generation) || !isCurrent()) return;
+    const observed = await this.freshObservation(agent.id, cached, refreshes);
     const now = this.ports.now();
-    const observed = await this.ports.quota(agent.id, false);
     const periods = periodDiagnostics(observed, config, now);
     const observedEligible = QUOTA_PERIODS.flatMap((period) => {
       const decision = evaluateQuota(observed[period], config, now);
@@ -283,6 +348,17 @@ export class QuotaCoordinator {
       periods,
       ...(primary ? { lastFetchedAt: primary.fetchedAt, remainingPercent: primary.remainingPercent } : {}),
     };
+    const cachedIdentity = accountIdentity(cached);
+    const observedIdentity = accountIdentity(observed);
+    if (accountIdentities(cached).size > 1 || accountIdentities(observed).size > 1 ||
+      (cachedIdentity && observedIdentity && cachedIdentity !== observedIdentity)) {
+      this.set(agent.id, { ...base, status: "unknown", reason: "account-or-window-changed" });
+      return;
+    }
+    if (exhaustedQuota(observed, now)) {
+      this.set(agent.id, { ...base, status: "skipped", reason: "quota-exhausted" });
+      return;
+    }
     if (observedEligible.length === 0) {
       const firstUnknown = periods.find((entry) => entry.status === "unknown" || entry.status === "error");
       this.set(agent.id, { ...base, status: firstUnknown ? "unknown" : "skipped",
@@ -294,22 +370,24 @@ export class QuotaCoordinator {
       return;
     }
 
-    const refreshed = await this.ports.quota(agent.id, true);
-    const refreshedStable = this.stableEligible(observedEligible, refreshed, config);
-    if (refreshedStable.accountChanged || refreshedStable.eligible.length === 0) {
-      this.set(agent.id, { ...base, status: "unknown", reason: "account-or-window-changed" });
-      return;
-    }
     if (!agent.cwd) {
       this.set(agent.id, { ...base, status: "unknown", reason: "no-project-root" });
       return;
     }
-    // A single agent cannot safely dispatch for two different current accounts.
-    const refreshedEligible = refreshedStable.eligible;
+    if (agent.turnId) {
+      const existing = (await this.ports.store.list()).find((receipt) =>
+        receipt.agentId === agent.id && receipt.turnId === agent.turnId);
+      if (existing) {
+        this.set(agent.id, { ...base, status: existing.stage === "claimed" ? "uncertain" : existing.stage,
+          lastAttemptAt: existing.claimedAt, lastDispatchStage: existing.stage,
+          documentPath: existing.documentPath, reason: "already-sent" });
+        return;
+      }
+    }
 
     const newWindows: Array<{ quota: Available; key: string }> = [];
     const previouslyClaimed: DispatchReceipt[] = [];
-    for (const quota of refreshedEligible) {
+    for (const quota of observedEligible) {
       const key = this.keyFor(agent.id, quota);
       const existing = await this.priorClaim(agent.id, quota);
       if (existing) previouslyClaimed.push(existing);
@@ -331,14 +409,19 @@ export class QuotaCoordinator {
       }
       return;
     }
-    if (agent.isBusy && (config.activeTurnMode !== "steer" || !agent.supportsSteer)) {
+    if (config.activeTurnMode !== "steer" || !agent.supportsSteer) {
       this.set(agent.id, { ...base, status: "deferred", reason: "turn-in-progress" });
       return;
     }
-    if (!await this.permitted(generation)) return;
-    // Second forced refresh closes the account-switch gap before durable claim.
+    if (!await this.permitted(generation) || !isCurrent()) return;
+    // Independently verify this agent's current account before making a durable claim.
     const final = await this.ports.quota(agent.id, true);
-    const finalStable = this.stableEligible(refreshedEligible, final, config);
+    const finalStable = this.stableEligible(observedEligible, final, config);
+    if (exhaustedQuota(final, this.ports.now())) {
+      this.set(agent.id, { ...base, periods: periodDiagnostics(final, config, this.ports.now()),
+        status: "skipped", reason: "quota-exhausted" });
+      return;
+    }
     if (finalStable.accountChanged || finalStable.eligible.length === 0) {
       this.set(agent.id, { ...base, status: "unknown", reason: "account-or-window-changed" });
       return;
@@ -352,7 +435,7 @@ export class QuotaCoordinator {
       this.set(agent.id, { ...base, status: "skipped", reason: "above-threshold" });
       return;
     }
-    if (!await this.permitted(generation)) return;
+    if (!await this.permitted(generation) || !isCurrent()) return;
 
     let dispatchWindows = finalNewWindows;
     let claimed = false;
@@ -362,7 +445,7 @@ export class QuotaCoordinator {
     // prepare the group. Retry once with a fresh report and only uncovered keys.
     // Never send based on stale period/account identity after a conflicting claim.
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (!await this.permitted(generation)) return;
+      if (!await this.permitted(generation) || !isCurrent()) return;
       const [selected, ...alsoTriggered] = dispatchWindows;
       if (!selected) {
         this.set(agent.id, { ...base, status: "claimed", reason: "already-sent" });
@@ -381,9 +464,11 @@ export class QuotaCoordinator {
       }
       claimed = await this.ports.store.claimGroup({
         id: dispatchId, key: selected.key, agentId: agent.id, taskProjectRoot: agent.cwd, claimedAt,
+        ...(agent.turnId ? { turnId: agent.turnId } : {}),
       }, alsoTriggered.map((entry) => entry.key));
       if (claimed) break;
       if (attempt === 1) break;
+      if (!isCurrent()) return;
       const concurrent = await this.ports.quota(agent.id, true);
       const stable = this.stableEligible(finalStable.eligible, concurrent, config);
       if (stable.accountChanged || stable.eligible.length === 0) {
@@ -402,14 +487,14 @@ export class QuotaCoordinator {
       return;
     }
     const dispatchKey = dispatchWindows[0].key;
-    if (!await this.permitted(generation)) {
+    if (!await this.permitted(generation) || !isCurrent()) {
       await this.ports.store.cancelUnsent(dispatchKey);
       return;
     }
     this.set(agent.id, { ...base, status: "claimed", lastAttemptAt: claimedAt });
     try {
-      await this.ports.send(agent.id, prompt, agent.isBusy ? "steer" : "idle",
-        dispatchWindows.map((entry) => entry.quota), agent.cwd);
+      await this.ports.send(agent.id, prompt, "steer",
+        dispatchWindows.map((entry) => entry.quota), agent.cwd, agent.turnId);
       await this.ports.store.update(dispatchKey, "accepted", { acceptedAt: this.ports.now() });
       this.set(agent.id, { ...base, status: "accepted", lastAttemptAt: claimedAt,
         reason: "verification-pending" });

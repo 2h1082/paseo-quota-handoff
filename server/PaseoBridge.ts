@@ -14,7 +14,7 @@ export class QuotaChangedBeforeSendError extends KnownUnsentError {
 }
 
 export class DeferredSendError extends KnownUnsentError {
-  constructor() { super("agent turn in progress or state unknown"); }
+  constructor() { super("agent has no eligible active steering turn"); }
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -43,9 +43,26 @@ export function parseAgentListing(payload: unknown): Array<Record<string, unknow
   return Array.isArray(list) ? list.map(object).filter((x) => !!first(x.id, object(x.agent).id)) : [];
 }
 
+function agentFields(value: unknown): Record<string, unknown> {
+  const fields = object(value);
+  return { ...object(fields.agent), ...fields };
+}
+
+function hasRunningTurn(agent: Record<string, unknown>): boolean {
+  const state = first(agent.Status, agent.status, object(agent.status).state,
+    object(agent.status).kind, agent.state, object(agent.runtime).status, object(agent.runtime).state);
+  return agent.Archived !== true && agent.archived !== true && agent.isArchived !== true &&
+    (state === "running" || state === "busy" || state === "working");
+}
+
+function isChildAgent(agent: Record<string, unknown>): boolean {
+  return !!first(agent.ParentAgentId, agent.parentAgentId, agent.parentId, object(agent.parent).id);
+}
+
 function snapshot(entry: Record<string, unknown>, inspected: unknown): AgentTarget | null {
-  const detail = object(inspected);
-  const agent = { ...object(entry.agent), ...entry, ...object(detail.agent), ...detail };
+  const listed = agentFields(entry);
+  const detail = agentFields(inspected);
+  const agent = { ...listed, ...detail };
   const configuration = object(agent.config);
   const workspace = object(agent.workspace);
   // `agent ls --json` uses lower-case keys while `agent inspect --json`
@@ -54,26 +71,13 @@ function snapshot(entry: Record<string, unknown>, inspected: unknown): AgentTarg
   const cwd = first(agent.Cwd, agent.cwd, configuration.cwd, workspace.path, agent.workingDirectory);
   if (!id || !cwd || !isAbsolute(cwd)) return null;
 
-  const state = first(agent.Status, agent.state, agent.status, object(agent.status).state,
-    object(agent.status).kind, object(agent.runtime).status, object(agent.runtime).state);
-  const inactive = agent.Archived === true || agent.archived === true || agent.isArchived === true ||
-    state === "archived" || state === "closed" || state === "error" ||
-    state === "failed" || state === "stopped";
-  // A missing or unrecognised state is treated as busy so we never interrupt a turn.
-  // A boolean 'running: false' on an error/initializing snapshot is not an
-  // authoritative idle turn. Only an explicit, recognized status is sendable.
-  const idle = state === "idle" || state === "ready" || state === "waiting";
-  const running = state === "running" || state === "busy" ||
-    state === "working" || agent.isBusy === true || agent.running === true;
-  const provider = first(agent.Provider, agent.provider, configuration.provider);
+  // Inspection must independently prove a running turn; the listing may be stale.
+  const running = hasRunningTurn(detail);
+  const provider = first(detail.Provider, detail.provider, object(detail.config).provider);
   return {
-    id, cwd, isChild: !!first(agent.ParentAgentId, agent.parentAgentId, agent.parentId, object(agent.parent).id),
-    isActive: !inactive, isBusy: running || !idle,
-    // The inspect capabilities omit steer; use only Paseo's native adapters known to implement it.
-    // A provider name alone cannot prove there is an active turn. Unknown,
-    // initializing and inactive snapshots must not be steered.
-    supportsSteer: ["running", "busy", "working"].includes(state ?? "") &&
-      knownSteeringProvider(provider),
+    id, cwd, isChild: isChildAgent(listed) || isChildAgent(detail),
+    isActive: running, isBusy: running,
+    supportsSteer: running && knownSteeringProvider(provider),
   };
 }
 
@@ -97,47 +101,56 @@ export async function listAgentTargets(
   const argv = ["agent", "ls", "--global", "--json", "--background"];
   const payload: unknown = JSON.parse(await cli(argv));
   const entries = parseAgentListing(payload);
-  const targets: AgentTarget[] = [];
-  for (const entry of entries) {
+  const candidates = entries.flatMap((entry) => {
     const id = first(entry.id, object(entry.agent).id);
-    if (!id) continue;
-    if (options.targetAgentIds.length > 0 && !options.targetAgentIds.includes(id)) continue;
-    if (["closed", "archived", "error"].includes(first(entry.status) ?? "")) continue;
-    try {
-      const detail: unknown = JSON.parse(await cli(["agent", "inspect", id, "--json"]));
-      const target = snapshot(entry, detail);
-      if (target?.isActive && (options.includeChildAgents || !target.isChild)) targets.push(target);
-    } catch { /* Uninspectable agent is not eligible for automated messages. */ }
-  }
-  return targets;
+    if (!id) return [];
+    if (options.targetAgentIds.length > 0 && !options.targetAgentIds.includes(id)) return [];
+    const listed = agentFields(entry);
+    if (!hasRunningTurn(listed) || (!options.includeChildAgents && isChildAgent(listed))) return [];
+    return [{ id, entry }];
+  });
+  const targets: Array<AgentTarget | undefined> = new Array(candidates.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, async () => {
+    while (cursor < candidates.length) {
+      const index = cursor++;
+      const { id, entry } = candidates[index];
+      try {
+        const detail: unknown = JSON.parse(await cli(["agent", "inspect", id, "--json"]));
+        const target = snapshot(entry, detail);
+        if (target?.id === id && target.isActive && (options.includeChildAgents || !target.isChild)) targets[index] = target;
+      } catch { /* Uninspectable agent is not eligible for automated messages. */ }
+    }
+  }));
+  return targets.filter((target): target is AgentTarget => !!target);
 }
 
 export async function sendHandoff(cli: CliRunner, agentId: string, prompt: string,
   behavior: "steer" | "idle",
   canSend: (inspected: AgentTarget) => Promise<boolean | "quota-changed"> = async () => true,
-  stillAuthorized: () => Promise<boolean | "quota-changed"> = async () => true): Promise<void> {
+  stillAuthorized: () => Promise<boolean | "quota-changed"> = async () => true,
+  stillCurrent: () => boolean = () => true): Promise<void> {
   let detail: unknown;
   try { detail = JSON.parse(await cli(["agent", "inspect", agentId, "--json"])); }
   catch { throw new KnownUnsentError("pre-send inspect failed"); }
   const inspected = snapshot({ id: agentId }, detail);
-  if (!inspected || !inspected.isActive || !inspected.cwd ||
-    (inspected.isBusy && (behavior !== "steer" || !inspected.supportsSteer))) {
+  if (!inspected || inspected.id !== agentId || !inspected.isActive || !inspected.isBusy ||
+    behavior !== "steer" || !inspected.supportsSteer) {
     throw new DeferredSendError();
   }
   const permission = await canSend(inspected);
   if (permission === "quota-changed") throw new QuotaChangedBeforeSendError();
   if (!permission) throw new KnownUnsentError("pre-send authorization expired");
-  // Settings and a forced quota refresh may take time. An agent that became
-  // busy while the operator selected defer must not be steered as if still idle.
-  // There is no atomic daemon send-if-idle API; narrow the last inspection gap.
+  // Settings and quota refresh can take time. Require a running turn again.
   let newest: unknown;
   try { newest = JSON.parse(await cli(["agent", "inspect", agentId, "--json"])); }
   catch { throw new KnownUnsentError("last pre-send inspect failed"); }
   const finalAgent = snapshot({ id: agentId }, newest);
   const normalized = (path: string) => process.platform === "win32"
     ? resolve(path).toLowerCase() : resolve(path);
-  if (!finalAgent || !finalAgent.isActive || normalized(finalAgent.cwd) !== normalized(inspected.cwd) ||
-    (finalAgent.isBusy && (behavior !== "steer" || !finalAgent.supportsSteer))) {
+  if (!finalAgent || finalAgent.id !== agentId || !finalAgent.isActive || !finalAgent.isBusy || !finalAgent.supportsSteer ||
+    finalAgent.isChild !== inspected.isChild ||
+    normalized(finalAgent.cwd) !== normalized(inspected.cwd)) {
     throw new DeferredSendError();
   }
   // Settings/reload/account may change while the second inspection is in
@@ -146,8 +159,17 @@ export async function sendHandoff(cli: CliRunner, agentId: string, prompt: strin
   const finalPermission = await stillAuthorized();
   if (finalPermission === "quota-changed") throw new QuotaChangedBeforeSendError();
   if (!finalPermission) throw new KnownUnsentError("monitor stopped before final send");
-  // Match a normal Paseo user/agent message: steer the existing turn when supported.
-  // Paseo may still interrupt if its provider adapter reports steering unavailable.
+  let deliveryDetail: unknown;
+  try { deliveryDetail = JSON.parse(await cli(["agent", "inspect", agentId, "--json"])); }
+  catch { throw new KnownUnsentError("delivery inspect failed"); }
+  const deliveryAgent = snapshot({ id: agentId }, deliveryDetail);
+  if (!deliveryAgent || deliveryAgent.id !== agentId || !deliveryAgent.isActive ||
+    !deliveryAgent.isBusy || !deliveryAgent.supportsSteer || deliveryAgent.isChild !== inspected.isChild ||
+    normalized(deliveryAgent.cwd) !== normalized(inspected.cwd) || !stillCurrent()) {
+    throw new DeferredSendError();
+  }
+  // CLI has no atomic send-if-running/steer-only option. The turn can end after
+  // inspection; Paseo may also interrupt if provider steering is unavailable.
   const raw = await cli(["agent", "send", agentId, "--prompt", prompt,
     "--behavior", "steer", "--no-wait", "--json"], { timeoutMs: 30_000 });
   // A successful CLI exit means the daemon accepted the command. Interpret JSON

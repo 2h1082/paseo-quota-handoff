@@ -5,16 +5,16 @@
 
 **An opt-in [Paseo](https://paseo.sh/) daemon plugin that asks your running AI agent to save a task handoff before its account quota runs low.**
 
-Monitor the account's **five-hour and weekly quota windows** independently. When an enabled window crosses its configured **remaining quota** threshold, the plugin asks the *existing* agent to record its progress as Markdown in the **task-owning project's** `Docs/Handoffs/` directory. It then checks that the file was actually saved. No separate agent, account switcher, or installed handoff skill is required.
+Monitor the account's **five-hour and weekly quota windows** for explicitly running agents only. When an enabled window is at or below its configured **remaining quota** threshold and neither reported window is exhausted, the plugin asks the *existing* running agent to record its progress as Markdown in the **task-owning project's** `Docs/Handoffs/` directory. It then checks that the file was actually saved. No separate agent, account switcher, or installed handoff skill is required.
 
 > **Safe by default:** Monitoring starts **OFF**, and dry-run starts **ON**. Installing the plugin does not send messages to agents. Enable real handoffs only after reviewing the settings and testing with a disposable agent.
 
 ## Features
 
-- **Independent thresholds:** Enable/disable five-hour and weekly quota monitoring separately; configure either remaining threshold from 0% to 100% (10% by default).
-- **Account-aware checks:** Read usage for the current agent's account; reject missing, stale, conflicting, or unidentifiable quota reports rather than guessing.
-- **Active-turn handoff:** Prefer Paseo's native `steer` support for a running agent, or select `defer` to wait until it is idle. Native steering can fall back to interruption on some providers.
-- **One request per quota window:** Persist dispatch claims, combine simultaneous five-hour/weekly triggers, and avoid blind resends after ambiguous transport outcomes.
+- **Independent thresholds:** Enable/disable five-hour and weekly triggers separately; configure either remaining threshold from 0% to 100% (10% by default). An exhausted reported window blocks all handoffs for the account, even if that window's trigger is disabled. A threshold of 0% never triggers.
+- **Account-aware checks:** Refresh quota for running agents even when the cached value is above threshold. Share the first refreshed observation only for a matching, independently observed account identity, and verify each candidate's own account again before claiming and sending. Reject missing, stale, conflicting, or unidentifiable quota reports rather than guessing.
+- **Active-turn handoff:** Filter non-running sessions before inspection or quota reads, recheck the running state before sending, and use Paseo's native `steer` support. Turning steering off prevents dispatch; it never queues a request for an idle session. Native steering can fall back to interruption on some providers.
+- **One request per quota window and known turn:** Persist dispatch claims, combine simultaneous five-hour/weekly triggers, and suppress additional requests for the same observed Paseo turn ID, even across quota periods or resets. Avoid blind resends after ambiguous transport outcomes.
 - **Verified Markdown:** Distinguish a requested/accepted handoff from a readable handoff document. Reports are marked `verified` only after independent file readback.
 - **Desktop settings:** Control monitoring, dry-run, periods, percentages, poll interval, agent filters, and child-agent inclusion through Paseo's plugin settings screen.
 
@@ -58,30 +58,32 @@ In Paseo, open **Settings → Plugins → Paseo Quota Handoff → Settings**.
 | Dry-run | **ON** | Detect candidates without sending agent messages |
 | Five-hour window | ON, **10% remaining** | Trigger threshold for a valid 300-minute account window |
 | Weekly window | ON, **10% remaining** | Trigger threshold for a valid seven-day account window |
-| Poll interval | **60 seconds** | Regular checks; upstream usage caching may delay new values |
-| Steer running agents | **ON** | Ask the agent to checkpoint during a turn; may interrupt on fallback |
+| Poll interval | **60 seconds** | Regular checks and turn-start checks; provider refresh may still lag |
+| Steer running agents | **ON** | Ask the agent to checkpoint during a turn; OFF prevents dispatch, and native steer may interrupt on fallback |
 | Child agents | **OFF** | Target main agents unless explicitly enabled |
-| Target agent IDs | Empty | Empty targets all eligible agents on this daemon; IDs narrow the scope |
+| Target agent IDs | Empty | Empty targets all eligible running agents on this daemon; IDs narrow the scope |
 
 Recommended rollout:
 
 1. Enter the ID of a **disposable test agent** in the target list.
 2. Set **Monitoring ON** while keeping **Dry-run ON**. Confirm the reported quota windows and diagnostics.
 3. For a controlled test, switch **Dry-run OFF** with only that test agent targeted. Confirm a handoff file is produced and marked `verified`.
-4. Set your desired thresholds and agent scope. If active-turn interruption is unacceptable, turn off **Steer running agents** to defer until idle.
+4. Set your desired thresholds and agent scope. If active-turn interruption is unacceptable, turn off **Steer running agents** to prevent dispatch.
 
 For long-running tasks, earlier remaining thresholds such as **20% (five-hour)** and **15% (weekly)** give the agent more room to checkpoint. These are recommendations, not default settings or timing guarantees.
 
 ## What happens at the threshold?
 
 ```text
-Paseo agent-scoped usage
+Running agents only (list and inspect)
         ↓
-Validate window, account, timestamp and threshold
+Fresh account-scoped usage (shared observation, bounded parallel checks)
+        ↓
+Validate window, account, timestamp, positive quota and threshold
         ↓
 Reserve a durable, deduplicated handoff dispatch
         ↓
-Steer an active agent (or defer until idle)
+Recheck the agent's own quota and running turn, then steer
         ↓
 Agent saves <task project>/Docs/Handoffs/*.md
         ↓
@@ -102,7 +104,7 @@ paseo plugin enable paseo-quota-handoff
 paseo plugin remove paseo-quota-handoff
 ```
 
-Monitoring OFF stops new quota checks and requests. Previously accepted handoffs can continue to be checked read-only. The daemon stores deduplication state under `plugin-state/paseo-quota-handoff/DispatchState.json` in its own data directory. **Preserve that file across reinstalls/restarts** if you want to avoid repeat requests within the same quota window.
+Monitoring OFF stops new quota checks and requests. Previously accepted handoffs can continue to be checked read-only, including after their agent stops. The daemon stores deduplication state under `plugin-state/paseo-quota-handoff/DispatchState.json` in its own data directory. **Preserve that file across reinstalls/restarts** if you want to avoid repeat requests within the same quota window.
 
 If a crash leaves the dispatch store locked, stop/disable the plugin and verify no previous writer is active before investigating the lock directory. Never remove a live writer's lock or discard the state file just to clear a warning.
 
@@ -110,10 +112,10 @@ The plugin **does not switch accounts, launch a new agent, bypass quotas, or aut
 
 ## Limitations
 
-- The quota API may be cached, and the polling interval is not a strict deadline. Thresholds are evaluated from **reported account quota**, not a model's remaining context window.
+- The quota API may lag even when refreshed, and the polling interval is not a strict deadline. Thresholds are evaluated from **reported account quota**, not a model's remaining context window. The monitor cannot predict exhaustion between provider reports.
 - Provider responses without a unique account identity, valid reset time, fresh sample, or explicit supported window are ignored for that window.
-- Native `steer` is **best effort**, and Paseo may fall back to interrupting an in-progress turn. Select `defer` when avoiding interruption matters more than finishing before quota exhaustion.
-- A final account switch racing with the delivery acknowledgment cannot be made atomic across independent systems. A file is never marked `verified` solely because a message was accepted.
+- Native `steer` is **best effort**, and Paseo may fall back to interrupting an in-progress turn. Turn steering OFF to prevent dispatch.
+- Paseo's CLI has no atomic conditional send for the current running turn or account. A turn can finish or an account can switch after the final check but before daemon acceptance. Turn IDs are available through lifecycle hooks for observed turns; a turn already running when the plugin loads may only have the quota-window deduplication guard. A file is never marked `verified` solely because a message was accepted.
 - Host-local dispatch state does not coordinate multiple independent Paseo daemons. Cross-provider live steering and every runtime-reload race have not been exhaustively exercised.
 
 ## Development

@@ -17,6 +17,7 @@ export interface DispatchReceipt {
   /** Other quota windows that reached threshold in the very same dispatch. */
   coveredKeys?: string[];
   agentId: string;
+  turnId?: string;
   /** Saved at claim time so file verification survives an archived agent or monitoring OFF. */
   taskProjectRoot?: string;
   stage: DispatchStage;
@@ -61,6 +62,7 @@ export class FileDispatchStore {
         !Array.isArray((parsed as PersistedState).receipts)) throw new Error("invalid state version");
       const receipts = (parsed as PersistedState).receipts;
       if (receipts.some((entry) => !entry || typeof entry.key !== "string" ||
+        (entry.turnId !== undefined && (typeof entry.turnId !== "string" || !entry.turnId)) ||
         (entry.taskProjectRoot !== undefined && typeof entry.taskProjectRoot !== "string") ||
         !["claimed", "accepted", "verified", "uncertain"].includes(entry.stage))) {
         throw new Error("invalid state receipt");
@@ -173,7 +175,8 @@ export class FileDispatchStore {
       const records = await this.load();
       const incoming = new Set([receipt.key, ...coveredKeys]);
       if (incoming.size !== coveredKeys.length + 1) throw new Error("duplicate quota keys in claim");
-      if (records.some((entry) => [entry.key, ...(entry.coveredKeys ?? [])].some((key) => incoming.has(key)))) return false;
+      if (records.some((entry) => [entry.key, ...(entry.coveredKeys ?? [])].some((key) => incoming.has(key)) ||
+        (!!receipt.turnId && entry.agentId === receipt.agentId && entry.turnId === receipt.turnId))) return false;
       records.push({ ...receipt, coveredKeys: [...coveredKeys], stage: "claimed" });
       await this.persist();
       return true;
