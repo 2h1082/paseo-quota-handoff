@@ -6,8 +6,8 @@ import { monitorSettings } from "./shared/Settings";
 import { monitorDiagnosticsRpc } from "./shared/Diagnostics";
 import { QuotaCoordinator, type AgentDiagnostic } from "./server/Coordinator";
 import { FileDispatchStore, defaultStateFile, dispatchKey } from "./server/StateStore";
-import { KnownUnsentError, inspectTaskProjectRoot, listAgentTargets, recentAgentOutput, sendHandoff } from "./server/PaseoBridge";
-import { readQuotaWindows, runPaseoCli } from "./server/QuotaReader";
+import { KnownUnsentError, inspectTaskProjectRoot, listAgentTargets, recentAgentOutput, sendHandoff, type CliRunner } from "./server/PaseoBridge";
+import { createQuotaWindowReader, runPaseoCli } from "./server/QuotaReader";
 import { QUOTA_PERIODS, evaluateQuota, isValidConfig, mayDispatch, sameEligibleWindows, sameWindow, type MonitorConfig } from "./server/Policy";
 
 /** The stable local daemon identity is never shown to the user or outgoing agent. */
@@ -21,8 +21,13 @@ function hostKey(): string {
 }
 
 export default function contribute(server: PluginServerContext) {
+  return contributeWithCli(server, runPaseoCli);
+}
+
+export function contributeWithCli(server: PluginServerContext, cli: CliRunner) {
   const settings = server.registerSettings(monitorSettings);
   const store = new FileDispatchStore();
+  const readQuotaWindows = createQuotaWindowReader({ runCli: cli });
   let timer: ReturnType<typeof setInterval> | null = null;
   let verificationTimer: ReturnType<typeof setInterval> | null = null;
   let settingsRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -30,6 +35,11 @@ export default function contribute(server: PluginServerContext) {
   let closed = false;
   let currentRevision: string | null = null;
   let configGeneration = 0;
+  const turns = new Map<string, { id?: string; active: boolean }>();
+  function turnMatches(agentId: string, turnId?: string): boolean {
+    const known = turns.get(agentId);
+    return known ? known.active && known.id === turnId : turnId === undefined;
+  }
   const coordinator = new QuotaCoordinator({
     hostId: hostKey(),
     now: Date.now,
@@ -40,23 +50,26 @@ export default function contribute(server: PluginServerContext) {
     agents: async () => {
       const current = await settings.read();
       if (current.status !== "ready" || !current.values.enabled) return [];
-      return listAgentTargets(runPaseoCli, {
+      const agents = await listAgentTargets(cli, {
         includeChildAgents: current.values.includeChildAgents,
         targetAgentIds: current.values.targetAgentIds,
       });
+      return agents.filter((agent) => turns.get(agent.id)?.active !== false)
+        .map((agent) => ({ ...agent, turnId: turns.get(agent.id)?.id }));
     },
+    isCurrent: (agent) => turnMatches(agent.id, agent.turnId),
     quota: (agentId, forceRefresh) => readQuotaWindows(agentId, forceRefresh),
-    send: async (agentId, prompt, behavior, claimedWindows, taskProjectRoot) => {
+    send: async (agentId, prompt, behavior, claimedWindows, taskProjectRoot, turnId) => {
       // A cleanup or settings revision must revoke any in-flight CLI inspection.
       const requestGeneration = configGeneration;
-      if (closed) throw new KnownUnsentError("monitor stopped");
+      if (closed || !turnMatches(agentId, turnId)) throw new KnownUnsentError("turn ended or monitor stopped");
       let current;
       try { current = await settings.read(); }
       catch { throw new KnownUnsentError("monitor settings unavailable"); }
       if (!mayDispatch(current.status === "ready" ? current.values : null,
         requestGeneration, configGeneration, closed)) throw new KnownUnsentError("monitor disabled");
       const currentClaimStillEligible = async (): Promise<boolean | "quota-changed"> => {
-        if (closed || configGeneration !== requestGeneration) return false;
+        if (closed || configGeneration !== requestGeneration || !turnMatches(agentId, turnId)) return false;
         try {
           const latest = await settings.read();
           if (latest.status !== "ready" || !mayDispatch(latest.values,
@@ -70,7 +83,7 @@ export default function contribute(server: PluginServerContext) {
           // Close the avoidable gap introduced by claim persistence and the
           // asynchronous agent inspection. Never authorize yesterday's account.
           const currentQuota = await readQuotaWindows(agentId, true);
-          if (closed || configGeneration !== requestGeneration) return false;
+          if (closed || configGeneration !== requestGeneration || !turnMatches(agentId, turnId)) return false;
           if (!sameEligibleWindows(claimedWindows, currentQuota, latest.values, Date.now())) {
             return "quota-changed";
           }
@@ -90,18 +103,20 @@ export default function contribute(server: PluginServerContext) {
               return "quota-changed";
             }
           }
-          return !closed && configGeneration === requestGeneration;
+          return !closed && configGeneration === requestGeneration && turnMatches(agentId, turnId);
         } catch { return false; }
       };
-      await sendHandoff(runPaseoCli, agentId, prompt, behavior, async (inspected) => {
+      const stillCurrent = () => !closed && configGeneration === requestGeneration && turnMatches(agentId, turnId);
+      await sendHandoff(cli, agentId, prompt, behavior, async (inspected) => {
         const normalPath = (path: string) => process.platform === "win32"
           ? resolve(path).toLowerCase() : resolve(path);
         if (normalPath(inspected.cwd) !== normalPath(taskProjectRoot)) return false;
-        return currentClaimStillEligible();
-      }, currentClaimStillEligible);
+        if (current.status !== "ready" || (!current.values.includeChildAgents && inspected.isChild)) return false;
+        return stillCurrent();
+      }, currentClaimStillEligible, stillCurrent);
     },
-    output: (agentId, acceptedAt) => recentAgentOutput(runPaseoCli, agentId, acceptedAt),
-    agentTaskProjectRoot: (agentId) => inspectTaskProjectRoot(runPaseoCli, agentId),
+    output: (agentId, acceptedAt) => recentAgentOutput(cli, agentId, acceptedAt),
+    agentTaskProjectRoot: (agentId) => inspectTaskProjectRoot(cli, agentId),
     store,
   });
 
@@ -157,10 +172,17 @@ export default function contribute(server: PluginServerContext) {
     if (!closed && currentRevision === null) void applySettings();
   });
 
-  const stopTurnHook = server.addHook("agent.turn.after", async () => {
+  const stopStartHook = server.addHook("agent.turn.before", async ({ agent, turnId }) => {
     if (closed) return;
-    // Scan on completed turns in addition to the periodic daemon timer.
-    await coordinator.scan();
+    turns.set(agent.id, { id: turnId || undefined, active: true });
+    coordinator.requestScan();
+  });
+  const stopTurnHook = server.addHook("agent.turn.after", async ({ agent, turnId }) => {
+    if (closed) return;
+    const known = turns.get(agent.id);
+    if (!known || !known.id || !turnId || known.id === turnId) {
+      turns.set(agent.id, { id: turnId || undefined, active: false });
+    }
     void coordinator.reconcileOutstanding();
   });
 
@@ -209,6 +231,7 @@ export default function contribute(server: PluginServerContext) {
     stopTimer();
     if (verificationTimer) clearInterval(verificationTimer);
     unsubscribe();
+    stopStartHook();
     stopTurnHook();
   };
 }

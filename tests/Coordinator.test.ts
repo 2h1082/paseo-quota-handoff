@@ -36,7 +36,7 @@ function windows(fiveHour: QuotaSample = available(10), week: QuotaSample = {
 
 const agent: AgentTarget = {
   id: "agent_1", cwd: "C:\\Work\\TaskProject", isActive: true,
-  isChild: false, isBusy: false, supportsSteer: false,
+  isChild: false, isBusy: true, supportsSteer: true,
 };
 
 async function harness(config: MonitorConfig = { ...DEFAULT_CONFIG, enabled: true }) {
@@ -138,7 +138,7 @@ test("a crashed process's orphan lock can be reclaimed without losing its persis
   assert.equal((await next.list()).length, 1);
 });
 
-test("11% skips, exactly 10% and 0% are candidates in dry-run", async () => {
+test("11% skips, exactly 10% is a candidate, and 0% blocks dry-run", async () => {
   const h = await harness({ ...DEFAULT_CONFIG, enabled: true, dryRun: true });
   h.setReading(available(11));
   await h.coordinator.scan();
@@ -149,11 +149,12 @@ test("11% skips, exactly 10% and 0% are candidates in dry-run", async () => {
   assert.equal(h.coordinator.diagnostics().agents[0]?.status, "candidate");
   h.setReading(available(0));
   await h.coordinator.scan();
-  assert.equal(h.coordinator.diagnostics().agents[0]?.status, "candidate");
+  assert.equal(h.coordinator.diagnostics().agents[0]?.status, "skipped");
+  assert.equal(h.coordinator.diagnostics().agents[0]?.reason, "quota-exhausted");
   assert.equal(h.sent.length, 0);
 });
 
-test("weekly-only 11% skips, 10% and 0% trigger at independent 10% settings", async () => {
+test("weekly-only 11% skips, 10% triggers and 0% blocks at independent 10% settings", async () => {
   const h = await harness({ ...DEFAULT_CONFIG, enabled: true, dryRun: true });
   h.setReading(windows({ status: "unknown", period: "five_hour", reason: "five_hour_missing" }, weekly(11)));
   await h.coordinator.scan();
@@ -164,7 +165,8 @@ test("weekly-only 11% skips, 10% and 0% trigger at independent 10% settings", as
   assert.deepEqual(h.coordinator.diagnostics().agents[0]?.periods?.map((period) => period.candidate), [false, true]);
   h.setReading(weekly(0));
   await h.coordinator.scan();
-  assert.equal(h.coordinator.diagnostics().agents[0]?.status, "candidate");
+  assert.equal(h.coordinator.diagnostics().agents[0]?.status, "skipped");
+  assert.equal(h.coordinator.diagnostics().agents[0]?.reason, "quota-exhausted");
   assert.equal(h.sent.length, 0);
 });
 
@@ -176,7 +178,7 @@ test("weekly-only live trigger sends once and re-arms in a new seven-day window"
   assert.match(h.sent[0].prompt, /reported weekly quota/);
   await h.secondCoordinator().scan();
   assert.equal(h.sent.length, 1);
-  h.setReading(weekly(0, { resetAt: new Date(now + 11 * 24 * 3600_000).toISOString() }));
+  h.setReading(weekly(5, { resetAt: new Date(now + 11 * 24 * 3600_000).toISOString() }));
   await h.coordinator.scan();
   assert.equal(h.sent.length, 2);
 });
@@ -522,7 +524,7 @@ test("accepted request stays one-shot across overlapping scans, restart, OFF/ON;
   h.config.enabled = true;
   await h.secondCoordinator().scan();
   assert.equal(h.sent.length, 1);
-  h.setReading(available(0, { resetAt: new Date(now + 7 * 3600_000).toISOString() }));
+  h.setReading(available(5, { resetAt: new Date(now + 7 * 3600_000).toISOString() }));
   await h.coordinator.scan();
   assert.equal(h.sent.length, 2);
 });
@@ -540,7 +542,7 @@ test("account switched before dispatch and settings turned OFF in flight cannot 
 
 test("busy unsupported steer defers and child agents honor scope", async () => {
   const h = await harness({ ...DEFAULT_CONFIG, enabled: true, dryRun: false });
-  h.setAgents([{ ...agent, isBusy: true }, { ...agent, id: "child", isChild: true }]);
+  h.setAgents([{ ...agent, supportsSteer: false }, { ...agent, id: "child", isChild: true }]);
   await h.coordinator.scan();
   assert.equal(h.sent.length, 0);
   assert.equal(h.coordinator.diagnostics().agents[0]?.status, "deferred");
@@ -551,7 +553,7 @@ test("busy unsupported steer defers and child agents honor scope", async () => {
   assert.equal(h.sent[0].agentId, "child");
 });
 
-test("busy native-steering agents receive one in-turn handoff and defer mode waits", async () => {
+test("busy native-steering agents receive one in-turn handoff and steering off never wakes an idle turn", async () => {
   const h = await harness({ ...DEFAULT_CONFIG, enabled: true, dryRun: false, activeTurnMode: "steer" });
   h.setAgents([{ ...agent, isBusy: true, supportsSteer: true }]);
   await h.coordinator.scan();
@@ -563,13 +565,16 @@ test("busy native-steering agents receive one in-turn handoff and defer mode wai
   await deferred.coordinator.scan();
   assert.equal(deferred.sent.length, 0);
   assert.equal(deferred.coordinator.diagnostics().agents[0]?.status, "deferred");
+  deferred.setAgents([{ ...agent, isBusy: false, supportsSteer: false }]);
+  await deferred.coordinator.scan();
+  assert.equal(deferred.sent.length, 0);
 });
 
 test("several agents sharing one account each get a separate claim", async () => {
   const h = await harness({ ...DEFAULT_CONFIG, enabled: true, dryRun: false });
   h.setAgents([agent, { ...agent, id: "agent_2" }]);
   await h.coordinator.scan();
-  assert.deepEqual(h.sent.map((record) => record.agentId), ["agent_1", "agent_2"]);
+  assert.deepEqual(h.sent.map((record) => record.agentId).sort(), ["agent_1", "agent_2"]);
 });
 
 test("ambiguous send does not retry and is persisted as uncertain", async () => {

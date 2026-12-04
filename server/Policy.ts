@@ -53,13 +53,10 @@ export function ruleFor(config: MonitorConfig, period: QuotaPeriod): QuotaRule {
   return period === "five_hour" ? config.fiveHour : config.weekly;
 }
 
-export function evaluateQuota(reading: QuotaSample, config: MonitorConfig, now: number): QuotaDecision {
-  if (!config.enabled) return { kind: "skip", reason: "monitor-off" };
-  const rule = ruleFor(config, reading.period);
-  if (!rule.enabled) return { kind: "skip", reason: "period-disabled" };
-  if (reading.status !== "available") return { kind: "unknown", reason: reading.reason };
+function validWindow(reading: QuotaSample, now: number): reading is Extract<QuotaSample, { status: "available" }> {
+  if (reading.status !== "available") return false;
   const expected = reading.period === "five_hour" ? 300 : 10080;
-  if (
+  return !(
     reading.durationMinutes !== expected ||
     !reading.sourceId || !reading.accountKey || !reading.windowId || !reading.resetAt ||
     !Number.isFinite(reading.remainingPercent) ||
@@ -67,7 +64,23 @@ export function evaluateQuota(reading: QuotaSample, config: MonitorConfig, now: 
     !Number.isFinite(reading.fetchedAt) ||
     reading.fetchedAt > now + 30_000 || now - reading.fetchedAt > MAX_REPORT_AGE_MS ||
     !Number.isFinite(Date.parse(reading.resetAt)) || Date.parse(reading.resetAt) <= now
-  ) return { kind: "unknown", reason: "invalid-or-stale-window" };
+  );
+}
+
+export function exhaustedQuota(windows: QuotaWindows, now: number): boolean {
+  return QUOTA_PERIODS.some((period) => {
+    const reading = windows[period];
+    return validWindow(reading, now) && reading.remainingPercent === 0;
+  });
+}
+
+export function evaluateQuota(reading: QuotaSample, config: MonitorConfig, now: number): QuotaDecision {
+  if (!config.enabled) return { kind: "skip", reason: "monitor-off" };
+  const rule = ruleFor(config, reading.period);
+  if (!rule.enabled) return { kind: "skip", reason: "period-disabled" };
+  if (reading.status !== "available") return { kind: "unknown", reason: reading.reason };
+  if (!validWindow(reading, now)) return { kind: "unknown", reason: "invalid-or-stale-window" };
+  if (reading.remainingPercent === 0) return { kind: "skip", reason: "quota-exhausted" };
   if (reading.remainingPercent > rule.remainingThresholdPercent) {
     return { kind: "skip", reason: "above-threshold" };
   }
@@ -85,7 +98,7 @@ export function sameEligibleWindows(
   claimed: Extract<QuotaSample, { status: "available" }>[], current: QuotaWindows,
   config: MonitorConfig, now: number,
 ): boolean {
-  return claimed.length > 0 && claimed.every((before) => {
+  return !exhaustedQuota(current, now) && claimed.length > 0 && claimed.every((before) => {
     const after = current[before.period];
     return sameWindow(before, after) && evaluateQuota(after, config, now).kind === "eligible";
   });
@@ -109,5 +122,5 @@ export function mayDispatch(
   config: MonitorConfig | null, requestGeneration: number, currentGeneration: number, closed: boolean,
 ): boolean {
   return !closed && requestGeneration === currentGeneration && !!config &&
-    isValidConfig(config) && config.enabled && !config.dryRun;
+    isValidConfig(config) && config.enabled && !config.dryRun && config.activeTurnMode === "steer";
 }

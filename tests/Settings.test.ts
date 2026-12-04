@@ -63,4 +63,5 @@ test("pre-send authorization expires on reload, setting revision, or disabled mo
   assert.equal(mayDispatch(live, 4, 4, true), false);
   assert.equal(mayDispatch({ ...live, enabled: false }, 4, 4, false), false);
   assert.equal(mayDispatch({ ...live, dryRun: true }, 4, 4, false), false);
+  assert.equal(mayDispatch({ ...live, activeTurnMode: "defer" }, 4, 4, false), false);
 });
